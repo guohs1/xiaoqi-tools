@@ -157,19 +157,44 @@ function detectColumns(items,pageW){
   if(left<total*0.15||right<total*0.15)return null;
   return gutterX;
 }
-function buildLines(items,fontInfo){
-  var sorted=items.filter(function(it){return it.str;}).slice()
-    .sort(function(a,b){return b.transform[5]-a.transform[5]||a.transform[4]-b.transform[4];});
+/* 同栏内按 PDF 原顺序识别紧挨基字的短标记。先对齐基线，再按纵坐标分行。 */
+function scriptAlign(base,part,pageH){
+  if(!/(?:^|[^A-Za-z])[A-Za-z]{1,3}$|[0-9)\]]$/.test(base.s)||
+     !/^(?:[+-]?\d{1,3}|\d{1,2}[+-]|[A-Za-z+-])$/.test(part.s))return;
+  /* 页边数字、远离基字的小字、同字号文字和轻微基线抖动不作上下标。 */
+  if(Math.min(base.y,part.y)<pageH*0.06||Math.max(base.y,part.y)>pageH*0.94)return;
+  var ratio=part.size/base.size,gap=(part.x-base.x-base.w)/base.size,rise=(part.y-base.y)/base.size;
+  if(ratio<0.5||ratio>0.82||gap< -0.08||gap>0.18||Math.abs(rise)<0.16||rise< -0.4||rise>0.55)return;
+  return rise>0?'superscript':'subscript';
+}
+function buildLines(items,fontInfo,pageH){
+  var sorted=[],prev=null;
+  items.forEach(function(it){
+    if(!it.str){prev=null;return;}
+    var tr=it.transform,fi=fontInfo[it.fontName]||{};
+    var part={x:tr[4],y:tr[5],w:it.width,s:it.str,size:Math.hypot(tr[2],tr[3])||8.5,
+      bold:!!fi.bold,italic:!!fi.italic};
+    var horizontal=it.dir==='ltr'&&tr[0]>0&&tr[3]>0&&!tr[1]&&!tr[2];
+    if(prev&&horizontal){
+      if(prev.align&&!part.s.trim())part.y=prev.y;
+      else if(!prev.align){
+        part.align=scriptAlign(prev,part,pageH);
+        /* Word 会自动缩小上下标，传入基字字号以免二次缩小。 */
+        if(part.align){part.y=prev.y;part.size=prev.size;}
+      }
+    }
+    sorted.push(part);
+    prev=horizontal&&!it.hasEOL?part:null;
+  });
+  sorted.sort(function(a,b){return b.y-a.y||a.x-b.x;});
   var lines=[];
-  sorted.forEach(function(it){
-    var size=Math.hypot(it.transform[2],it.transform[3])||8.5;
-    var y=it.transform[5],line=null;
+  sorted.forEach(function(part){
+    var size=part.size,y=part.y,line=null;
     for(var i=lines.length-1;i>=0&&i>=lines.length-4;i--){
       if(Math.abs(lines[i].y-y)<=Math.max(2,size*0.45)){line=lines[i];break;}
     }
     if(!line){line={y:y,parts:[],size:0};lines.push(line);}
-    var fi=fontInfo[it.fontName]||{};
-    line.parts.push({x:it.transform[4],w:it.width,s:it.str,size:size,bold:!!fi.bold,italic:!!fi.italic});
+    line.parts.push(part);
     if(size>line.size)line.size=size;
   });
   lines.forEach(function(l){
@@ -194,7 +219,8 @@ function runXml(part,bodySize){
   var sz=Math.round(19*Math.min(2.2,Math.max(0.65,part.size/bodySize))); /* 半磅，正文9.5pt */
   var rPr='<w:rPr><w:sz w:val="'+sz+'"/><w:szCs w:val="'+sz+'"/>'+
     (part.bold?'<w:b/>':'')+(part.italic?'<w:i/>':'')+
-    '<w:rFonts w:ascii="Times New Roman" w:eastAsia="SimSun" w:hAnsi="Times New Roman"/></w:rPr>';
+    '<w:rFonts w:ascii="Times New Roman" w:eastAsia="SimSun" w:hAnsi="Times New Roman"/>'+
+    (part.align?'<w:vertAlign w:val="'+part.align+'"/>':'')+'</w:rPr>';
   return '<w:r>'+rPr+'<w:t xml:space="preserve">'+escXml(part.s)+'</w:t></w:r>';
 }
 function lineRunsXml(line,bodySize){
@@ -312,7 +338,7 @@ async function convertPdf(arrayBuffer,onProgress){
     var colBlocks=cols.map(function(col){
       var items=tc.items.filter(function(it){
         var cx=it.transform[4]+it.width/2;return cx>=col.x0&&cx<col.x1;});
-      var lines=buildLines(items,fontInfo);
+      var lines=buildLines(items,fontInfo,pageH);
       lines.forEach(function(l){totalChars+=l.text.length;});
       var colImages=images.filter(function(im){
         var cx=im.x+im.w/2;return cx>=col.x0&&cx<col.x1;});
